@@ -311,6 +311,23 @@ unemployment benefit periods in the saved work history JSON (`situationType: une
 else 2020. `--period MM/YYYY-MM/YYYY` (or `auto` = first benefit period) also requests one period certificate; the site
 issues one period certificate per day, so the tool skips it when one was already saved today.
 
+Period fallback: the "Ejercicio" list of "De importes anuales" only offers recent years (on 2026-12-24: 2022-2026).
+When a requested year is not in that list, the tool requests one "De importes por periodo" certificate instead, covering
+the benefit months of that year (at most 12 months, the site limit), unless a saved period certificate already covers
+them, an explicit `--period` is requested, or a period certificate was already saved today (one per day). If the period
+form does not offer that year either, a page snapshot `sepe-YYYY-MM-DD-period-fallback-YYYY-page.*` is saved and the
+result says so. `refresh-all` treats a benefit year as saved when saved period certificates cover all its benefit months.
+
+Unavailable years: "De importes por periodo" offers the same recent years as "De importes anuales". When a year is strictly
+older than every year offered by both forms, it is confirmed unavailable from SEPE and recorded in
+`sepe-benefits.summary.json` as `unavailableYears[]` (`year`, `availableYears`, `availableFrom`, `availableTo`, `checkedAt`,
+`source`). `fetch-sepe` records it right away; `show-sepe`, `refresh-all` and the combined report also infer it from saved
+page snapshots (`sepe-YYYY-MM-DD-annual-YYYY-page.html` plus `sepe-YYYY-MM-DD-period-fallback-YYYY-page.html`). Re-summarizing
+keeps these entries and drops a year once a saved certificate covers it. `fetch-sepe` exits successfully when every requested
+year was downloaded or confirmed unavailable. `refresh-all` treats confirmed-unavailable years as resolved and skips them
+unless `--force`. The combined report marks such benefit periods `sepeStatus: "unavailable"`, and the dashboard shows
+"no disponible en SEPE" instead of "SEPE pendiente"; periods not fetched yet or failed for other reasons stay "pendiente".
+
 Output (`~/Documents/HuellaContributiva`): `sepe-YYYY-MM-DD-annual-YYYY.pdf/.txt`, `sepe-YYYY-MM-DD-period-YYYYMM-YYYYMM.pdf/.txt`,
 `sepe-YYYY-MM-DD-<step>-page.txt/html/png` when a step fails, and `sepe-benefits.summary.csv/.json`
 (columns `kind year period_from period_to status benefit_type gross irpf ss_deduction reass net source`).

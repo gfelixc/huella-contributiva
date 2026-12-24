@@ -84,7 +84,7 @@
       };
     });
     const benefitPeriods = (json.notes || []).filter((n) => n.type === 'benefit-period')
-      .map((n) => ({ from: n.period, to: n.periodTo || n.period, kind: n.kind || 'benefit', sepeIncluded: /SEPE deductions included/i.test(n.message || '') }));
+      .map((n) => ({ from: n.period, to: n.periodTo || n.period, kind: n.kind || 'benefit', sepeIncluded: /SEPE deductions included/i.test(n.message || ''), sepeUnavailable: n.sepeStatus === 'unavailable' || /not available from SEPE/i.test(n.message || '') }));
     return {
       meta: {
         generatedAt: json.generatedAt || null, currency: json.currency || 'EUR', coverage: json.coverage || null,
@@ -296,7 +296,7 @@
     if (n.type === 'benefit-period' && (m = /(\d{4}-\d{2}-\d{2})\.\.(\d{4}-\d{2}-\d{2})(?: \((\d+) days\))?/.exec(msg))) {
       const what = n.kind === 'erte-suspension' ? 'ERTE (contrato suspendido, prestación por desempleo)' : n.kind === 'erte-reduction' ? 'ERTE (reducción de jornada, prestación parcial)' : 'Prestación por desempleo';
       return `${what} del ${isoDate(m[1])} al ${isoDate(m[2])}${m[3] ? ` (${m[3]} días)` : ''} según la vida laboral. `
-        + (/SEPE deductions included/i.test(msg) ? 'Incluye la cuota retenida por el SEPE.' : 'No hay certificado del SEPE guardado (node cli.js fetch-sepe).');
+        + (/SEPE deductions included/i.test(msg) ? 'Incluye la cuota retenida por el SEPE.' : (n.sepeStatus === 'unavailable' || /not available from SEPE/i.test(msg)) ? 'No disponible en SEPE: el año está fuera del periodo que ofrece la sede del SEPE (últimos 5 años).' : 'No hay certificado del SEPE guardado (node cli.js fetch-sepe).');
     }
     if (n.type === 'regularization-pending') {
       return `Bases provisionales: no hay resultado de la regularización anual guardado${n.status === 'pending' ? ' (el servicio la muestra pendiente)' : ''}. Se consulta con node cli.js fetch-regularization (la Seguridad Social regulariza el año Y durante Y+1 / inicio de Y+2; los meses de tarifa plana o con prestación no se regularizan).`;
@@ -329,7 +329,10 @@
         out.push({ level: n.type === 'regularization-pending' ? 'pending' : 'reg', title: `${n.type === 'regularization-pending' ? 'Regularización RETA pendiente' : 'Regularización anual RETA'} · ${n.year || period}`, text: noteTextEs(n), original: n.message, period: n.period });
       } else if (n.type === 'benefit-period') {
         out.push({ level: 'erte', title: `ERTE / prestación por desempleo · ${period}`, text: noteTextEs(n), original: n.message, period: n.period });
-        if (!/SEPE deductions included/i.test(n.message || '')) out.push({ level: 'sepe', title: 'SEPE pendiente', text: 'No hay certificado del SEPE guardado para este periodo: la cuota del trabajador retenida de la prestación no está incluida (node cli.js fetch-sepe).', period: n.period });
+        if (!/SEPE deductions included/i.test(n.message || '')) {
+          if (n.sepeStatus === 'unavailable' || /not available from SEPE/i.test(n.message || '')) out.push({ level: 'info', title: 'SEPE: no disponible en SEPE', text: 'El SEPE ya no ofrece certificados de este año (fuera de su ventana de años): la cuota del trabajador retenida de la prestación no se puede obtener de la sede del SEPE.', period: n.period });
+          else out.push({ level: 'sepe', title: 'SEPE pendiente', text: 'No hay certificado del SEPE guardado para este periodo: la cuota del trabajador retenida de la prestación no está incluida (node cli.js fetch-sepe).', period: n.period });
+        }
       } else {
         const TITLES = { 'base-mismatch': 'Base distinta', 'reduced-quota': 'Cuota reducida', 'provisional-base': 'Base provisional', 'multiple-activity': 'Pluriactividad', 'quota-not-ok': 'Cálculo incompleto', 'sepe-period-certificate': 'Certificado SEPE por periodo' };
         out.push({ level: 'info', title: `${TITLES[n.type] || n.type} · ${period}`, text: noteTextEs(n), original: n.message, period: n.period });

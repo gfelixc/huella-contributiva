@@ -49,7 +49,6 @@ export const SEPE_FORBIDDEN = /correo|domicilio|confirmar|solicitud(es)? de pres
 const COOKIE_REJECT = /^\s*rechazar todas\s*$/i;
 const COOKIE_VEIL = '.cookies-veil, .js-cookies-banner'; // shown while body has .has-cookie-banner (fixed, z-index 5000)
 const ACCESS_PATH = /^\/DServiciosPrestanetWEB\/TipoAutenticadoAction\.do$/i;
-const SELECT_TEXT = /certificado de importes anuales percibidos|certificado de importe percibido por per[ií]odo|ejercicio|desde/i;
 const ONE_PER_DAY_TEXT = /no se permite solicitar en el mismo d[ií]a/i;
 
 // --- Selection (pure) -------------------------------------------------------------------
@@ -212,15 +211,104 @@ const click = async (page, re, label, roles = ['link', 'button']) => {
   return clickByText(page, re, { roles, label, forbidden: SEPE_FORBIDDEN });
 };
 
+/**
+ * Every visible <select> of every frame, in document order, as [{ el, options }] (options: option texts).
+ * The site header has its own language <select>, so callers must pick by option contents, never by position.
+ */
 async function visibleSelects(page) {
+  const vis = [];
   for (const frame of page.frames()) {
     const loc = frame.locator('select');
     const n = await loc.count().catch(() => 0);
-    const vis = [];
-    for (let i = 0; i < n; i++) if (await loc.nth(i).isVisible().catch(() => false)) vis.push(loc.nth(i));
-    if (vis.length) return vis;
+    for (let i = 0; i < n; i++) {
+      const el = loc.nth(i);
+      if (!(await el.isVisible().catch(() => false))) continue;
+      vis.push({ el, options: await el.locator('option').allTextContents().catch(() => []) });
+    }
   }
-  return [];
+  return vis;
+}
+
+// --- Pure helpers to recognise the year / month <select>s by their options (unit tested) ---
+const MONTH_NAMES_ES = ['enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio', 'julio', 'agosto', 'septiembre', 'setiembre', 'octubre', 'noviembre', 'diciembre'];
+const cleanOptions = (options) => (options || []).map((o) => String(o).replace(/\s+/g, ' ').trim()).filter(Boolean);
+/** A year <select>: at least one option is a 4-digit year (e.g. "2020"). */
+export const isYearSelect = (options) => cleanOptions(options).some((o) => /^(19|20)\d{2}$/.test(o));
+/** A month <select>: at least six distinct options are month numbers (1-12, "01"-"12") or Spanish month names. */
+export function isMonthSelect(options) {
+  const months = new Set();
+  for (const o of cleanOptions(options)) {
+    const low = o.toLowerCase();
+    if (/^(0?[1-9]|1[0-2])$/.test(o)) months.add(Number(o));
+    else if (MONTH_NAMES_ES.includes(low)) months.add(MONTH_NAMES_ES.indexOf(low === 'setiembre' ? 'septiembre' : low) + 1);
+  }
+  return months.size >= 6;
+}
+/** Pure: visible selects [{ options }] → index of the first year <select>, or -1 (language/other selects ignored). */
+export function findYearSelect(selects) {
+  return selects.findIndex((s) => isYearSelect(s.options));
+}
+/** Pure: years offered by a year <select>, as trimmed option texts. */
+export const yearOptions = (options) => cleanOptions(options).filter((o) => /^(19|20)\d{2}$/.test(o));
+/**
+ * Pure: visible selects [{ options }] → { fromMonth, fromYear, toMonth, toYear } indexes of the period form, or null.
+ * The month/year selects are taken in document order; any other select (e.g. the header language selector) is skipped.
+ */
+export function findPeriodSelects(selects) {
+  const kinds = selects.map((s, index) => ({ index, kind: isYearSelect(s.options) ? 'year' : isMonthSelect(s.options) ? 'month' : null })).filter((s) => s.kind);
+  const months = kinds.filter((s) => s.kind === 'month'); const years = kinds.filter((s) => s.kind === 'year');
+  if (months.length < 2 || years.length < 2) return null;
+  return { fromMonth: months[0].index, fromYear: years[0].index, toMonth: months[1].index, toYear: years[1].index };
+}
+
+// --- Period fallback for annual years the "De importes anuales" list no longer offers (pure, unit tested) ---
+const ymIndex = (ym) => Number(ym.slice(0, 4)) * 12 + Number(ym.slice(5, 7)) - 1;
+const indexYm = (i) => Math.floor(i / 12) + '-' + pad((i % 12) + 1);
+/** Saved file label of a period certificate: "period-YYYYMM-YYYYMM" → { from, to } ('YYYY-MM'), or null. */
+export function periodOfLabel(label) {
+  const m = /^period-(\d{4})(\d{2})-(\d{4})(\d{2})$/.exec(String(label || ''));
+  return m ? { from: m[1] + '-' + m[2], to: m[3] + '-' + m[4] } : null;
+}
+/**
+ * Pure: the "De importes por periodo" certificate to request instead of the annual certificate of a year that
+ * "De importes anuales" does not offer. It covers the benefit months of that year (work history), else the whole
+ * year, extended to at most 12 months (the site limit) with the neighbouring benefit months.
+ * benefitPeriods: [{ months: ['YYYY-MM', ...] }]. Returns { from, to, months, benefitMonths } ('YYYY-MM').
+ */
+export function periodFallbackForYear(year, benefitPeriods = []) {
+  const all = [...new Set((benefitPeriods || []).flatMap((p) => p.months || []))].filter((x) => /^\d{4}-\d{2}$/.test(x)).sort();
+  const inYear = all.filter((x) => Number(x.slice(0, 4)) === Number(year));
+  let a = ymIndex(inYear[0] || (year + '-01')); let b = ymIndex(inYear.at(-1) || (year + '-12'));
+  const idx = new Set(all.map(ymIndex));
+  for (let grew = true; grew;) { // widen with neighbouring benefit months while the span stays within 12 months
+    grew = false;
+    if (idx.has(a - 1) && b - a + 1 < 12) { a -= 1; grew = true; }
+    if (idx.has(b + 1) && b - a + 1 < 12) { b += 1; grew = true; }
+  }
+  const from = indexYm(a); const to = indexYm(b);
+  return { from, to, months: all.filter((x) => x >= from && x <= to), benefitMonths: inYear };
+}
+/**
+ * Pure: benefit months (['YYYY-MM']) of "year" not covered by any saved period range [{ from, to }] ('YYYY-MM').
+ * Without benefit months, the year counts as covered when a saved period overlaps it.
+ */
+export function uncoveredBenefitMonths(year, benefitPeriods = [], savedPeriods = []) {
+  const inYear = [...new Set((benefitPeriods || []).flatMap((p) => p.months || []))].filter((x) => Number(x.slice(0, 4)) === Number(year)).sort();
+  const covered = (x) => savedPeriods.some((r) => r && r.from && r.to && r.from <= x && x <= r.to);
+  if (inYear.length) return inYear.filter((x) => !covered(x));
+  return savedPeriods.some((r) => r && String(r.from).slice(0, 4) <= String(year) && String(r.to).slice(0, 4) >= String(year)) ? [] : [year + '-01'];
+}
+/**
+ * Pure: whether the period form offers the years of period { from, to } ('YYYY-MM').
+ * yearOptionsFrom / yearOptionsTo: the year options of the "Desde" / "Hasta" year selects; empty = not a select
+ * (free input), then nothing can be checked in advance.
+ */
+export function periodYearsOffered(period, yearOptionsFrom, yearOptionsTo) {
+  const fy = period.from.slice(0, 4); const ty = period.to.slice(0, 4);
+  const missing = [];
+  if (yearOptionsFrom.length && !yearOptionsFrom.includes(fy)) missing.push(fy);
+  if (yearOptionsTo.length && !yearOptionsTo.includes(ty) && !missing.includes(ty)) missing.push(ty);
+  return { ok: !missing.length, missing };
 }
 
 async function onTypesPage(page) {
@@ -290,6 +378,7 @@ export async function fetchSepeBenefits({ timeoutMs = SEPE_TIMEOUT_MS, auto = tr
   const context = sharedContext || (await launchChrome());
   const results = {};
   const files = [];
+  const confirmedUnavailableAll = [];
   try {
     await context.addInitScript(() => { window.print = () => {}; });
     const capture = attachPdfCapture(context);
@@ -321,38 +410,55 @@ export async function fetchSepeBenefits({ timeoutMs = SEPE_TIMEOUT_MS, auto = tr
 
     // Phase 2: one annual certificate per year.
     if (auto) {
+      const fallbackYears = [];
+      const annualOffered = {}; // year -> years offered by "De importes anuales" when the year was not offered
       for (const year of plan.years) {
         if (capture.isClosed() || Date.now() >= deadline) { results[`annual-${year}`] = 'not requested (window closed or timeout)'; continue; }
         if (!(await backToTypes())) { results[`annual-${year}`] = 'types page not available'; break; }
         if (!(await openType(sp, TYPE_ANNUAL, `annual ${year}`))) { results[`annual-${year}`] = '"De importes anuales" not found'; continue; }
         await settle(sp);
         const sels = await visibleSelects(sp);
-        if (!sels.length || !SELECT_TEXT.test(await pageText(sp))) { files.push(await saveSnapshot(sp, `annual-${year}`)); results[`annual-${year}`] = 'year selector not found (page saved)'; continue; }
-        const options = await sels[0].locator('option').allTextContents().catch(() => []);
-        if (!options.some((o) => o.trim() === String(year))) { results[`annual-${year}`] = `year not offered (available: ${options.map((o) => o.trim()).filter(Boolean).join(', ')})`; continue; }
-        await fillField(sels[0], [String(year)]);
+        const yearIdx = findYearSelect(sels);
+        if (yearIdx < 0) { files.push(await saveSnapshot(sp, `annual-${year}`)); results[`annual-${year}`] = `year selector not found (${sels.length} other select(s) on the page; page saved)`; continue; }
+        const options = yearOptions(sels[yearIdx].options);
+        if (!options.includes(String(year))) { files.push(await saveSnapshot(sp, `annual-${year}`)); results[`annual-${year}`] = `year not offered by "De importes anuales" (available: ${options.join(', ')}; page saved)`; fallbackYears.push(year); annualOffered[year] = options.map(Number); continue; }
+        if (!(await fillField(sels[yearIdx].el, [String(year)]))) { files.push(await saveSnapshot(sp, `annual-${year}`)); results[`annual-${year}`] = 'year could not be selected (page saved)'; continue; }
         if (!(await click(sp, ACCEPT, `year ${year}`, ['button', 'link']))) { results[`annual-${year}`] = '"Aceptar" not found'; continue; }
         const r = await downloadFromRequestScreen(sp, capture, `annual ${year}`);
         if (r.buf) { files.push(await savePdf(r.buf, `annual-${year}`)); results[`annual-${year}`] = 'ok'; } else { files.push(await saveSnapshot(sp, `annual-${year}`)); results[`annual-${year}`] = r.message; }
         log(`annual ${year}: ${results[`annual-${year}`]}`);
       }
+      // Period fallback: years that "De importes anuales" no longer offers (the list only shows recent years).
+      // The site issues one period certificate per day, so at most one fallback period per run.
+      if (fallbackYears.length && !capture.isClosed() && Date.now() < deadline) {
+        const names = await fs.readdir(OUTPUT_DIR).catch(() => []);
+        const savedPeriods = classifySepeFiles(names).map((f) => periodOfLabel(f.label)).filter(Boolean);
+        const doneToday = names.some((f) => f.startsWith(`${SEPE_PREFIX}-${today()}-period-`) && f.endsWith('.pdf'));
+        let used = false;
+        for (const year of fallbackYears) {
+          const key = `annual-${year}`;
+          const period = periodFallbackForYear(year, plan.benefitPeriods);
+          const label = `${period.from}..${period.to}`;
+          if (!uncoveredBenefitMonths(year, plan.benefitPeriods, savedPeriods).length) { results[key] += '; covered by a saved period certificate'; continue; }
+          if (plan.period) { results[key] += "; period fallback " + label + " not requested (an explicit --period certificate is requested instead)"; continue; }
+          if (doneToday || used) { results[key] += `; period fallback ${label} not requested (the site allows one period certificate per day)`; continue; }
+          if (!(await backToTypes())) { results[key] += '; period fallback not requested (types page not available)'; break; }
+          used = true;
+          const r = await requestPeriod(sp, capture, period, files, `period-fallback-${year}`);
+          results[key] += r.ok ? `; period fallback ${label} (${r.key}): ok` : `; period fallback ${label} failed: ${r.message}`;
+          if (!r.ok && r.notOffered && olderThanOffered(year, annualOffered[year], r.availableYears)) {
+            const avail = [...new Set([...(annualOffered[year] || []), ...r.availableYears])].sort((x, y) => x - y);
+            confirmedUnavailableAll.push({ year, availableYears: avail, availableFrom: avail[0], availableTo: avail.at(-1), checkedAt: today(), source: 'fetch-sepe' });
+            results[key] += '; not available from SEPE (outside its year window; recorded)';
+          }
+          log(`annual ${year}: ${results[key]}`);
+        }
+      }
       // Optional period certificate (desde mes/año — hasta mes/año).
       if (plan.period && !capture.isClosed() && Date.now() < deadline && (await backToTypes())) {
-        const key = `period-${plan.period.from.replace('-', '')}-${plan.period.to.replace('-', '')}`;
-        if (await openType(sp, TYPE_PERIOD, 'period')) {
-          await settle(sp);
-          const sels = await visibleSelects(sp);
-          if (sels.length >= 4) {
-            const [fy, fm] = plan.period.from.split('-'); const [ty, tm] = plan.period.to.split('-');
-            await fillField(sels[0], [fm, String(Number(fm))]); await fillField(sels[1], [fy]);
-            await fillField(sels[2], [tm, String(Number(tm))]); await fillField(sels[3], [ty]);
-            if (await click(sp, ACCEPT, 'period', ['button', 'link'])) {
-              const r = await downloadFromRequestScreen(sp, capture, 'period');
-              if (r.buf) { files.push(await savePdf(r.buf, key)); results[key] = 'ok'; } else { files.push(await saveSnapshot(sp, key)); results[key] = r.message; }
-            } else results[key] = '"Aceptar" not found';
-          } else { files.push(await saveSnapshot(sp, key)); results[key] = 'period selectors not found (page saved)'; }
-        } else results[key] = '"De importes por periodo" not found';
-        log(`${key}: ${results[key]}`);
+        const r = await requestPeriod(sp, capture, plan.period, files, 'period');
+        results[r.key] = r.ok ? 'ok' : r.message;
+        log(`${r.key}: ${results[r.key]}`);
       }
     }
     // Manual / keep-open: save every PDF the user downloads.
@@ -366,12 +472,161 @@ export async function fetchSepeBenefits({ timeoutMs = SEPE_TIMEOUT_MS, auto = tr
     if (!sharedContext) await context.close().catch(() => {});
   }
   const pdfs = files.filter((f) => f.pdfPath);
+  let unavailableYears = [];
+  try {
+    if (confirmedUnavailableAll.length) await persistUnavailable(confirmedUnavailableAll);
+    unavailableYears = (await summarizeSepe()).unavailableYears || [];
+  } catch { /* summary not writable */ }
+  const unavailableSet = new Set(unavailableYears.map((u) => u.year));
+  const benign = /not available from SEPE|not offered by|period fallback|covered by a saved period|requested period certificate/;
+  const allUnavailable = !pdfs.length && plan.years.length > 0 && plan.years.every((y) => unavailableSet.has(y))
+    && Object.entries(results).every(([rk, v]) => benign.test(String(v)) || (rk.startsWith('period-') && /not offered/.test(String(v))));
+  if (allUnavailable) {
+    return {
+      ok: true, unavailable: true, results, plan, unavailableYears, files: files.map((f) => f.txtPath).filter(Boolean),
+      message: `No SEPE certificate PDF was downloaded: ${plan.years.join(', ')} not available from SEPE (outside its year window). ${Object.entries(results).map(([rk, v]) => rk + ': ' + v).join('; ')}`,
+    };
+  }
   if (!pdfs.length) return { ok: false, results, files: files.map((f) => f.txtPath), plan, message: `No SEPE certificate PDF was downloaded. ${Object.entries(results).map(([k, v]) => `${k}: ${v}`).join('; ')}` };
   const sum = await summarizeSepe();
   return {
     ok: true, results, plan, files: files.map((f) => f.pdfPath || f.txtPath),
     message: `Downloaded ${pdfs.length} SEPE certificate(s). ${Object.entries(results).map(([k, v]) => `${k}: ${v}`).join('; ')}. Summary ${fileName(sum.csvPath) || '-'} in ${OUTPUT_DIR_LABEL}.`,
   };
+}
+
+/**
+ * Requests one "De importes por periodo" certificate for period { from, to } ('YYYY-MM') from the types page:
+ * opens the type, checks that the year selects offer the period, selects Desde/Hasta, "Aceptar", downloads.
+ * snapshotLabel: label of the page snapshot saved on failure. Returns { ok, key, message }.
+ */
+async function requestPeriod(sp, capture, period, files, snapshotLabel = null) {
+  const key = `period-${period.from.replace('-', '')}-${period.to.replace('-', '')}`;
+  const snap = async () => { files.push(await saveSnapshot(sp, snapshotLabel || key)); };
+  if (!(await openType(sp, TYPE_PERIOD, 'period'))) return { ok: false, key, message: '"De importes por periodo" not found' };
+  await settle(sp);
+  const sels = await visibleSelects(sp);
+  const pick = findPeriodSelects(sels);
+  if (!pick) {
+    // No month/year selects: the form may use free text inputs (MM/AAAA) instead; not automated.
+    const inputs = await visiblePeriodInputs(sp);
+    await snap();
+    return { ok: false, key, message: `period selectors not found (${inputs} visible text input(s) on the page; page saved)` };
+  }
+  const [fy, fm] = period.from.split('-'); const [ty, tm] = period.to.split('-');
+  const offered = periodYearsOffered(period, yearOptions(sels[pick.fromYear].options), yearOptions(sels[pick.toYear].options));
+  if (!offered.ok) {
+    await snap();
+    const avail = [...new Set([...yearOptions(sels[pick.fromYear].options), ...yearOptions(sels[pick.toYear].options)])];
+    return { ok: false, key, notOffered: true, availableYears: avail.map(Number).sort((x, y) => x - y), message: `period not offered by "De importes por periodo" (year ${offered.missing.join(', ')} not in its list; available: ${avail.join(', ')}; page saved)` };
+  }
+  const ok = [
+    await fillField(sels[pick.fromMonth].el, [fm, String(Number(fm))]), await fillField(sels[pick.fromYear].el, [fy]),
+    await fillField(sels[pick.toMonth].el, [tm, String(Number(tm))]), await fillField(sels[pick.toYear].el, [ty]),
+  ].every(Boolean);
+  if (!ok) { await snap(); return { ok: false, key, message: 'period could not be selected (page saved)' }; }
+  if (!(await click(sp, ACCEPT, 'period', ['button', 'link']))) return { ok: false, key, message: '"Aceptar" not found' };
+  const r = await downloadFromRequestScreen(sp, capture, 'period');
+  if (r.buf) { files.push(await savePdf(r.buf, key)); return { ok: true, key, message: 'ok' }; }
+  await snap();
+  return { ok: false, key, message: r.message };
+}
+
+/** Count of visible text inputs in every frame (diagnostic only, when the period selects are not found). */
+async function visiblePeriodInputs(page) {
+  let n = 0;
+  for (const frame of page.frames()) {
+    const loc = frame.locator('input[type="text"], input:not([type])');
+    const c = await loc.count().catch(() => 0);
+    for (let i = 0; i < c; i++) if (await loc.nth(i).isVisible().catch(() => false)) n += 1;
+  }
+  return n;
+}
+
+// --- Years confirmed unavailable from SEPE (outside the site's year window), persisted in the summary ---
+
+/** Pure: strictly older than every offered year (both lists non-empty). */
+export function olderThanOffered(year, annualYears, periodYears) {
+  const a = (annualYears || []).map(Number).filter(Number.isFinite); const p = (periodYears || []).map(Number).filter(Number.isFinite);
+  if (!a.length || !p.length) return false;
+  return Number(year) < Math.min(...a) && Number(year) < Math.min(...p);
+}
+/** Pure: option texts of the <select> with this id in a saved page snapshot. */
+export function selectOptionsById(html, id) {
+  const m = new RegExp('<select[^>]*\\bid="' + id + '"[^>]*>([\\s\\S]*?)</select>', 'i').exec(String(html || ''));
+  if (!m) return [];
+  return [...m[1].matchAll(/<option[^>]*>([^<]*)</gi)].map((x) => x[1].replace(/\s+/g, ' ').trim());
+}
+const SNAPSHOT_RE = /^sepe-(\d{4}-\d{2}-\d{2})-(annual|period-fallback)-(\d{4})-page\.html$/;
+/**
+ * Pure: confirmed-unavailable entries inferred from saved page snapshots.
+ * annual: [{ year, day, years }] ("Ejercicio" options), period: [{ year, day, years }] (period form year options).
+ * A year is confirmed only when both forms were saved and it is strictly older than every year offered by both.
+ */
+export function unavailableFromSnapshots(annual, period) {
+  const out = [];
+  for (const a of annual) {
+    const ps = period.filter((p) => p.year === a.year);
+    if (!ps.length) continue;
+    const pYears = [...new Set(ps.flatMap((p) => p.years))];
+    if (!olderThanOffered(a.year, a.years, pYears)) continue;
+    const avail = [...new Set([...a.years, ...pYears])].map(Number).sort((x, y) => x - y);
+    const checkedAt = [a.day, ...ps.map((p) => p.day)].sort().at(-1);
+    out.push({ year: a.year, availableYears: avail, availableFrom: avail[0], availableTo: avail.at(-1), checkedAt, source: 'page snapshots' });
+  }
+  return out;
+}
+/** Pure: a saved certificate (file labels or parsed records) covers the year. */
+export function certificateCoversYear(year, files = [], records = []) {
+  const y = String(year);
+  if (files.some((f) => f.label === 'annual-' + y)) return true;
+  const ranges = files.map((f) => periodOfLabel(f.label)).filter(Boolean)
+    .concat((records || []).filter((r) => r && r.periodFrom && r.periodTo && r.status !== 'unparsed').map((r) => ({ from: r.periodFrom, to: r.periodTo })));
+  if (ranges.some((r) => String(r.from).slice(0, 4) <= y && String(r.to).slice(0, 4) >= y)) return true;
+  return (records || []).some((r) => r && r.kind === 'annual' && String(r.year) === y);
+}
+/**
+ * Pure: merge unavailable entries (previous summary, snapshots, this run); newer checkedAt wins per year;
+ * entries whose year is now covered by a saved certificate are dropped.
+ */
+export function mergeUnavailableYears(lists, { files = [], records = [] } = {}) {
+  const byYear = new Map();
+  for (const e of lists.flat()) {
+    if (!e || !Number.isFinite(Number(e.year))) continue;
+    const year = Number(e.year);
+    const prev = byYear.get(year);
+    if (!prev || String(e.checkedAt || '') >= String(prev.checkedAt || '')) byYear.set(year, { ...e, year });
+  }
+  return [...byYear.values()].filter((e) => !certificateCoversYear(e.year, files, records)).sort((a, b) => a.year - b.year);
+}
+async function readUnavailableSnapshots() {
+  const names = await fs.readdir(OUTPUT_DIR).catch(() => []);
+  const annual = []; const period = [];
+  for (const f of names) {
+    const m = SNAPSHOT_RE.exec(f);
+    if (!m) continue;
+    const html = await fs.readFile(path.join(OUTPUT_DIR, f), 'utf8').catch(() => '');
+    const years = (ids) => [...new Set(ids.flatMap((id) => yearOptions(selectOptionsById(html, id))))].map(Number);
+    if (m[2] === 'annual') annual.push({ year: Number(m[3]), day: m[1], years: years(['age']) });
+    else period.push({ year: Number(m[3]), day: m[1], years: years(['desdeAge', 'hastaAge']) });
+  }
+  return unavailableFromSnapshots(annual, period);
+}
+async function readPreviousUnavailable() {
+  try {
+    const j = JSON.parse(await fs.readFile(path.join(OUTPUT_DIR, SEPE_PREFIX + '-benefits.summary.json'), 'utf8'));
+    return Array.isArray(j.unavailableYears) ? j.unavailableYears : [];
+  } catch { return []; }
+}
+
+/** Adds confirmed-unavailable entries to the summary (summarizeSepe then re-checks them against the saved certificates). */
+async function persistUnavailable(entries) {
+  const jsonPath = path.join(OUTPUT_DIR, SEPE_PREFIX + '-benefits.summary.json');
+  let prev = {};
+  try { prev = JSON.parse(await fs.readFile(jsonPath, 'utf8')); } catch { /* none yet */ }
+  const merged = mergeUnavailableYears([Array.isArray(prev.unavailableYears) ? prev.unavailableYears : [], entries]);
+  await fs.mkdir(OUTPUT_DIR, { recursive: true });
+  await fs.writeFile(jsonPath, JSON.stringify({ currency: 'EUR', records: [], benefitPeriods: [], ...prev, unavailableYears: merged }, null, 1), 'utf8');
 }
 
 // --- Saved results (no browser) ----------------------------------------------------------------
@@ -395,14 +650,15 @@ export async function summarizeSepe() {
   const records = selectSepeRecords(parsed);
   const wh = await loadWorkHistory();
   const periods = wh ? wh.benefitPeriods : [];
-  // Nothing saved yet (e.g. a first run or a dry run): no summary files are written.
-  if (!list.length) return { records, periods, unparsed: [], csvPath: null, jsonPath: null, files: 0 };
+  const unavailableYears = mergeUnavailableYears([await readPreviousUnavailable(), await readUnavailableSnapshots()], { files: list, records });
+  // Nothing saved yet (e.g. a first run or a dry run): no summary files are written, unless years are confirmed unavailable.
+  if (!list.length && !unavailableYears.length) return { records, periods, unparsed: [], unavailableYears: [], csvPath: null, jsonPath: null, files: 0 };
   const csvPath = path.join(OUTPUT_DIR, `${SEPE_PREFIX}-benefits.summary.csv`);
   const jsonPath = path.join(OUTPUT_DIR, `${SEPE_PREFIX}-benefits.summary.json`);
   await fs.mkdir(OUTPUT_DIR, { recursive: true });
   await fs.writeFile(csvPath, sepeToCsv(records), 'utf8');
-  await fs.writeFile(jsonPath, JSON.stringify({ currency: 'EUR', records, benefitPeriods: periods, unparsed: parsed.filter((p) => p.status === 'unparsed').map((p) => p.source) }, null, 1), 'utf8');
-  return { records, periods, unparsed: parsed.filter((p) => p.status === 'unparsed').map((p) => p.source), csvPath, jsonPath, files: list.length };
+  await fs.writeFile(jsonPath, JSON.stringify({ currency: 'EUR', records, benefitPeriods: periods, unavailableYears, unparsed: parsed.filter((p) => p.status === 'unparsed').map((p) => p.source) }, null, 1), 'utf8');
+  return { records, periods, unavailableYears, unparsed: parsed.filter((p) => p.status === 'unparsed').map((p) => p.source), csvPath, jsonPath, files: list.length };
 }
 
 /** Compact view; detail 'full' adds `rawFiles` (local certificate file names; raw text stays local). Filters: years (list). */

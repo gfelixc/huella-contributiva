@@ -65,7 +65,7 @@ export function viaOf(p) {
   return { via: 'self-employed', viaType: 'self-employed' };
 }
 
-export function buildContributionsReport({ quotaRecords = [], paidRecords = [], sepeRecords = [], benefitPeriods = [], regularizationRecords = [], bases = null, basesText = null, now = new Date(), filter = {}, sources = {} } = {}) {
+export function buildContributionsReport({ quotaRecords = [], paidRecords = [], sepeRecords = [], sepeUnavailableYears = [], benefitPeriods = [], regularizationRecords = [], bases = null, basesText = null, now = new Date(), filter = {}, sources = {} } = {}) {
   const inSel = monthPredicate(filter);
   const payerOk = (p) => (!filter.payer || filter.payer === 'all' || p.payerType === filter.payer)
     && (!filter.payerName || String(p.payerName || '').toLowerCase().includes(String(filter.payerName).toLowerCase())
@@ -161,10 +161,15 @@ export function buildContributionsReport({ quotaRecords = [], paidRecords = [], 
     const ms = bp.months.filter(inSel);
     if (!ms.length) continue;
     const sepeCovered = payments.some((p) => p.payerType === 'public_agency' && p.periodFrom <= ms.at(-1) && p.periodTo >= ms[0]);
+    // Not covered and every year of the period confirmed outside SEPE's year window → unavailable (not pending).
+    const bpYears = [...new Set(ms.map((m) => Number(m.slice(0, 4))))];
+    const unavailableSet = new Set((sepeUnavailableYears || []).map((u) => Number(typeof u === 'object' ? u.year : u)));
+    const sepeUnavailable = !sepeCovered && bpYears.length > 0 && bpYears.every((y) => unavailableSet.has(y));
     notes.push({
       type: 'benefit-period', period: ms[0], periodTo: ms.at(-1), kind: bp.kind,
+      sepeStatus: sepeCovered ? 'included' : sepeUnavailable ? 'unavailable' : 'pending',
       message: `${bp.kind === 'erte-suspension' ? 'ERTE (contract suspended, unemployment benefit)' : bp.kind === 'erte-reduction' ? 'ERTE (reduced hours, partial benefit)' : 'unemployment benefit'} ${bp.from}..${bp.to}${bp.days ? ` (${bp.days} days)` : ''} per the work history report; months ${ms.join(',')}`
-        + (sepeCovered ? '; SEPE deductions included' : '; no SEPE certificate saved for it (fetch-sepe)'),
+        + (sepeCovered ? '; SEPE deductions included' : sepeUnavailable ? '; not available from SEPE (outside its year window)' : '; no SEPE certificate saved for it (fetch-sepe)'),
     });
   }
 
@@ -462,7 +467,7 @@ export async function loadSaved() {
 export function buildFromSaved(s, { now = new Date(), filter = {} } = {}) {
   return buildContributionsReport({
     quotaRecords: s.quota ? s.quota.records : [], paidRecords: s.paid ? s.paid.records : [], bases: s.bases ? s.bases.full : null, now, filter,
-    sepeRecords: s.sepe ? s.sepe.records : [], regularizationRecords: s.regularization ? s.regularization.records : [], benefitPeriods: s.workHistory ? s.workHistory.benefitPeriods : [],
+    sepeRecords: s.sepe ? s.sepe.records : [], sepeUnavailableYears: s.sepe && Array.isArray(s.sepe.unavailableYears) ? s.sepe.unavailableYears : [], regularizationRecords: s.regularization ? s.regularization.records : [], benefitPeriods: s.workHistory ? s.workHistory.benefitPeriods : [],
     sources: {
       basesReport: s.bases ? s.bases.file : null,
       quotaCalculations: s.quota ? { day: s.quota.day, summary: path.basename(s.quota.csvPath) } : null,

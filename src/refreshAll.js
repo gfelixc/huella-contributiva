@@ -9,7 +9,7 @@ import { latestWorkHistoryJson, loadWorkHistory, fetchWorkHistoryFromPage } from
 import { fetchQuotaCalculations } from './quotas.js';
 import { fetchPaidContributions } from './paidQuotas.js';
 import { regularizationPlan, summarizeRegularization, fetchRetaRegularization } from './regularization.js';
-import { classifySepeFiles, fetchSepeBenefits } from './sepe.js';
+import { classifySepeFiles, fetchSepeBenefits, periodOfLabel, uncoveredBenefitMonths, summarizeSepe } from './sepe.js';
 import { loadSaved, buildFromSaved, generateContributionsReport } from './contributionsReport.js';
 import { generateDashboard } from './dashboard.js';
 
@@ -87,8 +87,13 @@ export function planStep(step, state, { force = false, maxAgeDays = DEFAULT_MAX_
     }
     case 'sepe': {
       if (!state.sepeYears.length) return skip('no unemployment benefit period in the work history');
-      const missing = force ? state.sepeYears : state.sepeYears.filter((y) => !state.sepeSavedYears.includes(y));
-      if (!missing.length) return skip(`annual certificates already saved (${state.sepeYears.join(', ')})`);
+      const unavailable = state.sepeUnavailableYears || [];
+      // Years confirmed outside SEPE's year window are resolved: not retried unless --force.
+      const missing = force ? state.sepeYears : state.sepeYears.filter((y) => !state.sepeSavedYears.includes(y) && !unavailable.includes(y));
+      if (!missing.length) {
+        const un = state.sepeYears.filter((y) => unavailable.includes(y) && !state.sepeSavedYears.includes(y));
+        return skip(un.length ? `no certificate to fetch: ${un.join(', ')} not available from SEPE (outside its year window)${un.length < state.sepeYears.length ? '; the others are saved' : ''}` : `annual certificates already saved (${state.sepeYears.join(', ')})`);
+      }
       return fetch(force ? `--force (${missing.join(', ')})` : `annual certificate(s) missing: ${missing.join(', ')}`, { years: missing });
     }
     default: throw new Error(`Unknown step ${step}`);
@@ -116,11 +121,19 @@ export async function collectState({ now = new Date() } = {}) {
   const whl = saved.workHistory || (await loadWorkHistory({ now }).catch(() => null));
   const sepeYears = [...new Set((whl ? whl.benefitPeriods : []).flatMap((p) => p.months.map((m) => Number(m.slice(0, 4)))))].filter((y) => y <= now.getFullYear()).sort();
   const names = await fs.readdir(OUTPUT_DIR).catch(() => []);
-  const sepeSavedYears = [...new Set(classifySepeFiles(names).map((f) => /^annual-(\d{4})$/.exec(f.label)).filter(Boolean).map((m) => Number(m[1])))];
+  const sepeFiles = classifySepeFiles(names);
+  const sepePeriods = sepeFiles.map((f) => periodOfLabel(f.label)).filter(Boolean);
+  // A benefit year counts as saved with its annual certificate, or with saved period certificate(s) covering
+  // all its benefit months (period fallback for years "De importes anuales" no longer offers).
+  const sepeBenefitPeriods = whl ? whl.benefitPeriods : [];
+  // Re-summarizing re-checks confirmed-unavailable years against the saved certificates (and infers them from snapshots).
+  let sepeUnavailableYears = [];
+  try { sepeUnavailableYears = ((await summarizeSepe()).unavailableYears || []).map((u) => Number(u.year)); } catch { /* none */ }
+  const sepeSavedYears = sepeYears.filter((y) => sepeFiles.some((f) => f.label === `annual-${y}`) || !uncoveredBenefitMonths(y, sepeBenefitPeriods, sepePeriods).length);
   return {
     today: today(), basesDay: saved.bases ? saved.bases.day : null, workHistoryDay: wh ? wh.day : null,
     quotaSaved: Boolean(saved.quota), quotaGaps, paidSaved: Boolean(saved.paid), paidGaps,
-    regYears, regStatus, sepeYears, sepeSavedYears,
+    regYears, regStatus, sepeYears, sepeSavedYears, sepeUnavailableYears,
   };
 }
 

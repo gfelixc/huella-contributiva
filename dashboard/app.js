@@ -117,7 +117,7 @@
     }
     const types = [...new Set(state.model.entries.map((e) => e.payerType))];
     $('#f-payer-types').innerHTML = types.map((t) => `<span class="chip" data-v="${esc(t)}"><span class="dot" style="background:${TYPE_COLORS[M.PAYER_TYPE_LABEL[t]] || '#999'}"></span>${esc(M.PAYER_TYPE_LABEL[t] || t)}</span>`).join('')
-      + (types.includes('public_agency') ? '' : '<span class="chip" title="Sin certificados del SEPE en el informe" style="opacity:.5;cursor:default">SEPE: sin datos</span>');
+      + (types.includes('public_agency') ? '' : sepeAllUnavailable() ? '<span class="chip" title="El SEPE ya no ofrece certificados de estos años" style="opacity:.5;cursor:default">SEPE: no disponible en SEPE</span>' : '<span class="chip" title="Sin certificados del SEPE en el informe" style="opacity:.5;cursor:default">SEPE: sin datos</span>');
     const regimes = [...new Set(state.model.entries.map((e) => e.regime).filter(Boolean))];
     $('#f-regimes').innerHTML = regimes.map((r) => `<span class="chip" data-v="${esc(r)}">${esc(M.DIMENSIONS.regime.get({ regime: r }))}</span>`).join('');
     for (const [box, key] of [['#f-payer-types', 'payerTypes'], ['#f-regimes', 'regimes']]) {
@@ -173,6 +173,8 @@
       + 'Fuentes: cálculos de cuotas, informe de cuotas ingresadas, certificados del SEPE e informe de bases (Import@ss). Panel local: no envía datos a ningún servidor.';
   }
 
+  // Every benefit period without SEPE data is confirmed unavailable from SEPE (outside its year window).
+  const sepeAllUnavailable = () => { const bps = (state.model.benefitPeriods || []).filter((bp) => !bp.sepeIncluded); return bps.length > 0 && bps.every((bp) => bp.sepeUnavailable); };
   const pendingRegYears = () => state.model.notes.filter((n) => n.type === 'regularization-pending').map((n) => n.year);
   const regSub = (k) => {
     const parts = [];
@@ -197,7 +199,7 @@
       { label: 'Total cotizado', value: k.total, sub: `${k.months} meses · ${k.entries} entradas`, accent: '#1e4f8c', type: null },
       { label: 'Trabajador', value: k.worker, sub: `${pct(k.worker, k.total)} · nómina + RETA`, accent: TYPE_COLORS.Trabajador, type: 'worker' },
       { label: 'Empresas', value: k.employer, sub: `${pct(k.employer, k.total)} · cuota empresarial`, accent: TYPE_COLORS.Empresas, type: 'employer' },
-      { label: 'SEPE / TGSS (organismos)', value: k.publicAgency, sub: has('public_agency') ? `SEPE ${eur0(k.sepe)}${k.refunds ? ` · devoluciones ${eur0(k.refunds)}` : ''}` : 'pendiente: sin certificado SEPE', accent: TYPE_COLORS['Organismo público (SEPE / TGSS)'], type: 'public_agency' },
+      { label: 'SEPE / TGSS (organismos)', value: k.publicAgency, sub: has('public_agency') ? `SEPE ${eur0(k.sepe)}${k.refunds ? ` · devoluciones ${eur0(k.refunds)}` : ''}` : (sepeAllUnavailable() ? 'no disponible en SEPE' : 'pendiente: sin certificado SEPE'), accent: TYPE_COLORS['Organismo público (SEPE / TGSS)'], type: 'public_agency' },
       { label: 'Regularización RETA', value: k.regularization + k.regularizationIncluded, sub: regSub(k), accent: '#3aa6a0', type: null },
       { label: 'Periodo', text: k.from ? `${M.periodLabel(k.from)} – ${M.periodLabel(k.to)}` : '—', sub: state.model.gaps.length ? `${state.model.gaps.length} hueco(s) · ${state.model.notes.length} aviso(s)` : `${state.model.notes.length} aviso(s)`, accent: '#7f8c9d', type: null },
     ];
@@ -405,7 +407,7 @@
       const x0 = idx[0] * bw; const x1 = (idx.at(-1) + 1) * bw;
       svg('rect', { x: x0, y: 0, width: x1 - x0, height: ih, fill: '#8a6bbe', 'fill-opacity': 0.12 }, g);
       const t = svg('text', { x: (x0 + x1) / 2, y: 10, 'text-anchor': 'middle', 'font-size': 10, fill: '#5f43a0' }, g);
-      t.textContent = bp.sepeIncluded ? 'ERTE' : 'ERTE · SEPE pendiente';
+      t.textContent = bp.sepeIncluded ? 'ERTE' : bp.sepeUnavailable ? 'ERTE · no disponible en SEPE' : 'ERTE · SEPE pendiente';
     }
     const grid = svg('g', { class: 'grid axis' }, g);
     for (let v = bottom; v <= top + 1e-6; v += step) {
